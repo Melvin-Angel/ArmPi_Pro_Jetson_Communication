@@ -15,7 +15,6 @@ from rclpy.node import Node
 from std_msgs.msg import Empty, String
 from std_srvs.srv import Trigger
 from .arm_coordinates import ArmCoordinates, pure_pitch
-from .arm_coordinates import ArmCoordinates, pure_pitch
 
 # Colcon installs the shared protocol module alongside this package.
 # Keep the explicit path override for existing deployments.
@@ -44,7 +43,8 @@ class JetsonToArmPi(Node):
         self.declare_parameter("pi_host", "192.168.50.20")
         self.declare_parameter("port", 8765)
         self.declare_parameter("heartbeat_s", 0.2)
-        self.declare_parameter("arm_motion_duration_s", 1.5)
+        # 0.20 s tracks 10 Hz dense Cartesian commands smoothly; override to 1.5 s for single-waypoint bench tests.
+        self.declare_parameter("arm_motion_duration_s", 0.2)
         self.declare_parameter("logical_arm_coordinates", False)
         self.declare_parameter("vendor_axes", [-2, 1, 3])
         self.declare_parameter("vendor_offset_m", [0.0, 0.0, 0.0])
@@ -197,17 +197,11 @@ class JetsonToArmPi(Node):
                 position, pitch = pose['position_m'], math.radians(pose['pitch_deg'])
                 if self.logical_arm:
                     position, pitch = self.arm_coordinates.from_vendor(position, pose['pitch_deg'])
-                position, pitch = pose['position_m'], math.radians(pose['pitch_deg'])
-                if self.logical_arm:
-                    position, pitch = self.arm_coordinates.from_vendor(position, pose['pitch_deg'])
                 pose_msg = PoseStamped()
                 pose_msg.header.stamp = self.get_clock().now().to_msg()
                 pose_msg.header.frame_id = "arm_base" if self.logical_arm else "vendor_arm"
                 pose_msg.pose.position.x, pose_msg.pose.position.y, pose_msg.pose.position.z = position
-                pose_msg.header.frame_id = "arm_base" if self.logical_arm else "vendor_arm"
-                pose_msg.pose.position.x, pose_msg.pose.position.y, pose_msg.pose.position.z = position
                 # This is a commanded pitch-only estimate, not forward kinematics.
-                half_pitch = pitch / 2.0
                 half_pitch = pitch / 2.0
                 pose_msg.pose.orientation.y = math.sin(half_pitch)
                 pose_msg.pose.orientation.w = math.cos(half_pitch)
