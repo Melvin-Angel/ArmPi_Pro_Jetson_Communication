@@ -43,8 +43,13 @@ class JetsonToArmPi(Node):
         self.declare_parameter("pi_host", "192.168.50.20")
         self.declare_parameter("port", 8765)
         self.declare_parameter("heartbeat_s", 0.2)
-        # 0.20 s tracks 10 Hz dense Cartesian commands smoothly; override to 1.5 s for single-waypoint bench tests.
-        self.declare_parameter("arm_motion_duration_s", 0.2)
+        # 0.35 s base duration smooths 10 Hz dense Cartesian commands on Hiwonder serial servos;
+        # large jumps automatically scale up to max_arm_motion_duration_s.
+        self.declare_parameter("arm_motion_duration_s", 0.35)
+        self.declare_parameter("initial_arm_motion_duration_s", 1.5)
+        self.declare_parameter("max_arm_motion_duration_s", 1.8)
+        self.declare_parameter("max_arm_speed_mps", 0.12)
+        self.declare_parameter("max_pitch_speed_radps", 1.0)
         self.declare_parameter("logical_arm_coordinates", False)
         self.declare_parameter("vendor_axes", [-2, 1, 3])
         self.declare_parameter("vendor_offset_m", [0.0, 0.0, 0.0])
@@ -60,6 +65,8 @@ class JetsonToArmPi(Node):
         self.port = int(self.get_parameter("port").value)
         self.outbound = queue.Queue(maxsize=100)
         self.inbound = queue.Queue(maxsize=100)
+        self._last_arm_cmd = None
+        self._last_gripper_cmd = None
         self.running = True
         self.worker = threading.Thread(target=self._network_loop, daemon=True)
         self.worker.start()
@@ -104,18 +111,40 @@ class JetsonToArmPi(Node):
         except ValueError as exc:
             self.get_logger().error('Rejected arm command: ' + str(exc))
             return
+        base_duration = float(self.get_parameter("arm_motion_duration_s").value)
+        if self._last_arm_cmd is not None:
+            last_pos, last_pitch = self._last_arm_cmd
+            if (max(abs(a - b) for a, b in zip(position, last_pos)) < 5e-4
+                    and abs(pitch_deg - last_pitch) < 0.1):
+                return
+            dist = math.dist(position, last_pos)
+            dpitch_rad = math.radians(abs(pitch_deg - last_pitch))
+            max_speed = max(1e-3, float(self.get_parameter("max_arm_speed_mps").value))
+            max_pitch_speed = max(1e-3, float(self.get_parameter("max_pitch_speed_radps").value))
+            max_duration = max(base_duration, float(self.get_parameter("max_arm_motion_duration_s").value))
+            duration_s = min(max_duration, max(base_duration, dist / max_speed, dpitch_rad / max_pitch_speed))
+        else:
+            duration_s = max(base_duration, float(self.get_parameter("initial_arm_motion_duration_s").value))
+        self._last_arm_cmd = (tuple(position), float(pitch_deg))
         self._queue("arm_pose", {"position_m": position,
                                  "pitch_deg": pitch_deg,
-                                 "duration_s": float(self.get_parameter("arm_motion_duration_s").value)})
+                                 "duration_s": duration_s})
 
     def _on_gripper(self, msg):
         command = msg.data.strip().lower()
         if command not in ("open", "close"):
             self.get_logger().warn("gripper command must be 'open' or 'close'")
             return
+        # Deduplicate repeated 10 Hz ROS gripper commands so the Hiwonder servo
+        # completes its 0.5 s stroke without resetting its internal ramp timer.
+        if command == self._last_gripper_cmd:
+            return
+        self._last_gripper_cmd = command
         self._queue("gripper", {"command": command, "duration_s": 0.5})
 
     def _on_stop(self, _msg):
+        self._last_arm_cmd = None
+        self._last_gripper_cmd = None
         self._queue("stop")
 
     def _on_get_state(self, _request, response):
@@ -134,6 +163,8 @@ class JetsonToArmPi(Node):
                 sock = socket.create_connection((self.pi_host, self.port), timeout=2.0)
                 sock.settimeout(0.05)
                 channel = JsonLineSocket(sock)
+                self._last_arm_cmd = None
+                self._last_gripper_cmd = None
                 self._put_inbound({"type": "connection", "payload": {"connected": True}})
                 while self.running:
                     try:
